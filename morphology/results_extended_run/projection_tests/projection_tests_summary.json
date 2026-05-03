@@ -1,0 +1,12 @@
+{
+  "method": "qp",
+  "P0": 40,
+  "n_samples": 40,
+  "max_constraint_violation": 1.6147083670148277e-12,
+  "mean_constraint_violation": 4.0629305475547994e-13,
+  "max_idempotence_error": 0.0,
+  "mean_idempotence_error": 0.0,
+  "max_nonexpansive_ratio": 0.9119104059323784,
+  "mean_nonexpansive_ratio": 0.7781113621843209,
+  "max_excess_over_1": 0.0
+}

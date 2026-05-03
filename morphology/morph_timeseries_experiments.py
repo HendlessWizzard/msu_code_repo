@@ -1,589 +1,222 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+
 """
-Morphological filtering of time series in the sense of Pyt'ev--Chulichkov
-and classification experiments.
+Расширенные эксперименты для курсовой по морфологической фильтрации
+временных рядов в смысле Пытьева--Чуличкова.
 
-The code implements:
-1. Synthetic dataset with quasi-periodic and non-quasi-periodic classes.
-2. Mixed noise model: Gaussian noise + impulse outliers + slow drift.
-3. Morphological projection onto a convex set defined by alternating signs
-   of discrete second differences.
-4. QP implementation via scipy.optimize.minimize (SLSQP/trust-constr fallback).
-5. ADMM implementation for an economical approximate projection.
-6. Waveform / residual feature construction.
-7. Baseline, waveform-only and waveform+residual classification experiments.
-8. Validation selection of P0.
-9. Noise-grid stability experiments.
-10. Morphological applicability index M_V(x).
-11. Additional plots and CSV reports.
+Файл должен лежать рядом с:
+    morph_timeseries_experiments.py
 
-Recommended run:
-    python morph_timeseries_experiments.py --out results --method qp
+Добавляет эксперименты:
+1. projection_tests    — проверка A_tau w >= 0, P(Px)=Px, нерасширяемости.
+2. residual_only       — raw / waveform / residual / waveform+residual.
+3. qp_only             — только квазипериодические классы 0,1,2.
+4. selective           — selective morphology через M_V(x).
+5. compare_qp_admm     — сравнение QP и ADMM.
+6. noise_grid_extended — расширенная сетка шумов.
 
-For faster approximate runs:
-    python morph_timeseries_experiments.py --out results_admm --method admm
+Примеры запуска:
 
-Dependencies:
-    numpy scipy scikit-learn pandas matplotlib tqdm
+    python morph_experiments_extended.py --experiment projection_tests --out results_extended --method qp
 
-Author: generated for the course work
+    python morph_experiments_extended.py --experiment residual_only --out results_extended --method qp
+
+    python morph_experiments_extended.py --experiment qp_only --out results_extended --method qp
+
+    python morph_experiments_extended.py --experiment selective --out results_extended --method qp
+
+    python morph_experiments_extended.py --experiment compare_qp_admm --out results_extended
+
+    python morph_experiments_extended.py --experiment noise_grid_extended --out results_extended --method admm
+
+    python morph_experiments_extended.py --experiment all --out results_extended --method qp
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
-import time
-import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.optimize import LinearConstraint, minimize
-from scipy.sparse import diags, eye
-from scipy.sparse.linalg import factorized
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, confusion_matrix
+from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import train_test_split
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
+
+import morph_timeseries_base as base
 
 
 Array = np.ndarray
-ProjectionMethod = Literal["qp", "admm"]
+FeatureMode = Literal["raw", "waveform", "residual", "wave_res", "selective"]
 
 
 # =============================================================================
-# Configuration
+# Utility
 # =============================================================================
 
-@dataclass(frozen=True)
-class DatasetConfig:
-    """Configuration for synthetic time-series generation."""
-    T: int = 200
-    n_per_class: int = 80
-    n_classes: int = 6
-    random_state: int = 42
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
-@dataclass(frozen=True)
-class NoiseConfig:
-    """Mixed noise model:
-        x_t = s_t + eta_t + zeta_t + d_t
-
-    eta_t ~ N(0, sigma^2)
-    zeta_t = b_t * a_t, b_t ~ Bernoulli(p_imp), a_t ~ Uniform([-A_imp, A_imp])
-    d_t = A_drift * sin(2*pi*t/T_drift + phi)
-    """
-    sigma: float = 0.35
-    p_imp: float = 0.02
-    A_imp: float = 3.5
-    A_drift: float = 0.5
-    T_drift_multiplier: float = 1.5
+def save_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-@dataclass(frozen=True)
-class ProjectionConfig:
-    """Morphological projection configuration."""
-    method: ProjectionMethod = "qp"
-    max_iter: int = 1000
-    tol: float = 1e-7
-    admm_rho: float = 10.0
-    admm_abs_tol: float = 1e-4
-    admm_rel_tol: float = 1e-4
+def remap_labels(y: Array) -> Array:
+    unique = sorted(np.unique(y).tolist())
+    mapping = {old: new for new, old in enumerate(unique)}
+    return np.asarray([mapping[int(v)] for v in y], dtype=int)
 
 
-@dataclass(frozen=True)
-class ExperimentConfig:
-    """Main experiment configuration."""
-    p0_grid: Tuple[int, ...] = (28, 32, 36, 40, 44, 48, 52, 56, 64)
-    test_size: float = 0.25
-    val_size_from_trainval: float = 0.25
-    random_state: int = 42
-
-
-# =============================================================================
-# Synthetic signals
-# =============================================================================
-
-def _smooth_random_walk(
-    rng: np.random.Generator,
-    T: int,
-    scale: float,
-    kernel_size: int = 21,
-) -> Array:
-    """Smooth random perturbation used for amplitude and phase deformation."""
-    raw = rng.normal(0.0, scale, size=T)
-    kernel_x = np.linspace(-3.0, 3.0, kernel_size)
-    kernel = np.exp(-0.5 * kernel_x**2)
-    kernel /= kernel.sum()
-    return np.convolve(raw, kernel, mode="same")
-
-
-def generate_clean_signal(
-    class_id: int,
-    T: int,
-    rng: np.random.Generator,
-) -> Array:
-    """Generate one clean time series.
-
-    Classes 0-2 are quasi-periodic in morphology.
-    Classes 3-5 are non-quasi-periodic controls:
-      3: step signal,
-      4: sum of Gaussian peaks,
-      5: damped sinusoid.
-    """
-    t = np.arange(T, dtype=float)
-    u = t / max(T - 1, 1)
-
-    if class_id == 0:
-        # Quasi-periodic sinusoid with slow amplitude and phase deformation.
-        period = rng.uniform(34, 44)
-        amp = rng.uniform(0.9, 1.3)
-        phase = rng.uniform(0, 2 * np.pi)
-        amp_mod = 1.0 + 0.18 * np.sin(2 * np.pi * u * rng.uniform(0.6, 1.2) + rng.uniform(0, 2*np.pi))
-        phase_warp = 0.35 * np.sin(2 * np.pi * u * rng.uniform(0.5, 1.0) + rng.uniform(0, 2*np.pi))
-        y = amp * amp_mod * np.sin(2 * np.pi * t / period + phase + phase_warp)
-        y += 0.15 * np.sin(4 * np.pi * t / period + 0.3 * phase)
-        return y
-
-    if class_id == 1:
-        # Quasi-periodic cap/cup-like asymmetric wave.
-        period = rng.uniform(38, 52)
-        phase = rng.uniform(0, 2 * np.pi)
-        theta = 2 * np.pi * t / period + phase
-        y = 0.95 * np.sin(theta) + 0.33 * np.sin(2 * theta + 0.7)
-        y += 0.15 * np.cos(3 * theta)
-        y *= 1.0 + 0.12 * np.sin(2 * np.pi * u + rng.uniform(0, 2*np.pi))
-        return y
-
-    if class_id == 2:
-        # Quasi-periodic chirp-like signal with local period variation.
-        period0 = rng.uniform(32, 45)
-        chirp = rng.uniform(-0.8, 0.8)
-        theta = 2 * np.pi * (t / period0 + chirp * (u - 0.5) ** 2)
-        phase = rng.uniform(0, 2 * np.pi)
-        y = np.sin(theta + phase)
-        y += 0.25 * np.sin(2.2 * theta + 0.5)
-        y += 0.10 * _smooth_random_walk(rng, T, scale=0.2)
-        return y
-
-    if class_id == 3:
-        # Step-like signal.
-        t0 = int(rng.integers(T // 4, 3 * T // 4))
-        low = rng.uniform(-0.8, -0.2)
-        high = rng.uniform(0.5, 1.2)
-        slope = rng.uniform(-0.3, 0.3)
-        y = np.where(t >= t0, high, low)
-        y += slope * (u - 0.5)
-        return y
-
-    if class_id == 4:
-        # Sum of random Gaussian peaks.
-        y = np.zeros(T)
-        n_peaks = int(rng.integers(2, 5))
-        for _ in range(n_peaks):
-            mu = rng.uniform(0.15 * T, 0.85 * T)
-            width = rng.uniform(4, 14)
-            amp = rng.uniform(0.7, 1.6) * rng.choice([-1, 1], p=[0.25, 0.75])
-            y += amp * np.exp(-0.5 * ((t - mu) / width) ** 2)
-        y += rng.uniform(-0.2, 0.2)
-        return y
-
-    if class_id == 5:
-        # Damped sinusoid.
-        period = rng.uniform(24, 40)
-        gamma = rng.uniform(1.2, 3.5)
-        phase = rng.uniform(0, 2 * np.pi)
-        y = np.exp(-gamma * u) * np.sin(2 * np.pi * t / period + phase)
-        y += 0.15 * np.exp(-0.5 * gamma * u) * np.sin(4 * np.pi * t / period + phase)
-        return y
-
-    raise ValueError(f"Unknown class_id={class_id}")
-
-
-def add_noise(clean: Array, cfg: NoiseConfig, rng: np.random.Generator) -> Tuple[Array, Dict[str, Array]]:
-    """Add Gaussian noise, impulse outliers and slow drift."""
-    T = clean.size
-    t = np.arange(T, dtype=float)
-
-    gaussian = rng.normal(0.0, cfg.sigma, size=T)
-
-    mask = rng.random(T) < cfg.p_imp
-    impulse_amp = rng.uniform(-cfg.A_imp, cfg.A_imp, size=T)
-    impulse = mask.astype(float) * impulse_amp
-
-    T_drift = cfg.T_drift_multiplier * T
-    phase = rng.uniform(0, 2 * np.pi)
-    drift = cfg.A_drift * np.sin(2 * np.pi * t / T_drift + phase)
-
-    noisy = clean + gaussian + impulse + drift
-    components = {
-        "gaussian": gaussian,
-        "impulse": impulse,
-        "drift": drift,
-    }
-    return noisy, components
-
-
-def make_dataset(
-    data_cfg: DatasetConfig,
-    noise_cfg: NoiseConfig,
+def filter_classes(
+    X: Array,
+    X_clean: Array,
+    y: Array,
+    classes: Sequence[int],
 ) -> Tuple[Array, Array, Array]:
-    """Create clean and noisy datasets.
-
-    Returns:
-        X_noisy: shape (n_samples, T)
-        X_clean: shape (n_samples, T)
-        y: shape (n_samples,)
-    """
-    rng = np.random.default_rng(data_cfg.random_state)
-    X_clean: List[Array] = []
-    X_noisy: List[Array] = []
-    y: List[int] = []
-
-    for c in range(data_cfg.n_classes):
-        for _ in range(data_cfg.n_per_class):
-            clean = generate_clean_signal(c, data_cfg.T, rng)
-            noisy, _ = add_noise(clean, noise_cfg, rng)
-            X_clean.append(clean)
-            X_noisy.append(noisy)
-            y.append(c)
-
-    return np.vstack(X_noisy), np.vstack(X_clean), np.asarray(y, dtype=int)
+    mask = np.isin(y, np.asarray(classes))
+    return X[mask], X_clean[mask], remap_labels(y[mask])
 
 
-# =============================================================================
-# Morphological projection
-# =============================================================================
+def split_arrays(
+    X: Array,
+    X_clean: Array,
+    y: Array,
+    test_size: float,
+    val_size_from_trainval: float,
+    seed: int,
+):
+    idx = np.arange(len(y))
 
-def second_difference_matrix(T: int) -> Array:
-    """Dense second-difference matrix D2 of shape (T-2, T)."""
-    D = np.zeros((T - 2, T), dtype=float)
-    for j in range(T - 2):
-        D[j, j] = 1.0
-        D[j, j + 1] = -2.0
-        D[j, j + 2] = 1.0
-    return D
-
-
-def sparse_second_difference_matrix(T: int):
-    """Sparse second-difference matrix D2 of shape (T-2, T)."""
-    return diags(
-        diagonals=[np.ones(T - 2), -2 * np.ones(T - 2), np.ones(T - 2)],
-        offsets=[0, 1, 2],
-        shape=(T - 2, T),
-        format="csc",
+    idx_trainval, idx_test = train_test_split(
+        idx,
+        test_size=test_size,
+        stratify=y,
+        random_state=seed,
     )
 
-
-def tau_from_p0(T: int, P0: int) -> Array:
-    """Construct inflection grid from the characteristic period P0.
-
-    Inflection points are spaced approximately by P0/2.
-    """
-    half = max(2, int(round(P0 / 2)))
-    points = list(range(0, T, half))
-    if points[-1] != T - 1:
-        points.append(T - 1)
-    points = sorted(set(min(max(p, 0), T - 1) for p in points))
-    if points[0] != 0:
-        points.insert(0, 0)
-    return np.asarray(points, dtype=int)
-
-
-def sign_pattern_for_tau(tau: Array, start_sign: int = 1) -> Array:
-    """Alternating sign pattern for intervals."""
-    return np.asarray([start_sign * ((-1) ** k) for k in range(len(tau) - 1)], dtype=float)
-
-
-def constraint_signs_by_index(T: int, tau: Array, eps: Array) -> Array:
-    """Build epsilon_j for each second-difference index j=1,...,T-2.
-
-    The returned array has length T-2 and corresponds to D row index j-1.
-    If a second difference index is exactly on an inflection boundary, the
-    nearest interval convention is used; this is harmless for experiments.
-    """
-    signs = np.ones(T - 2, dtype=float)
-    for k in range(len(tau) - 1):
-        left, right = tau[k], tau[k + 1]
-        # second-difference mathematical index j is in (left, right)
-        for j in range(max(1, left + 1), min(T - 1, right)):
-            signs[j - 1] = eps[k]
-    return signs
-
-
-def build_constraint_matrix(T: int, tau: Array, eps: Array) -> Array:
-    """Build dense A such that A f >= 0."""
-    D = second_difference_matrix(T)
-    signs = constraint_signs_by_index(T, tau, eps)
-    return signs[:, None] * D
-
-
-def project_qp(
-    x: Array,
-    tau: Array,
-    eps: Array,
-    cfg: ProjectionConfig,
-) -> Array:
-    """Exact morphological projection via convex quadratic programming."""
-    T = x.size
-    A = build_constraint_matrix(T, tau, eps)
-
-    def fun(f: Array) -> float:
-        d = f - x
-        return 0.5 * float(np.dot(d, d))
-
-    def jac(f: Array) -> Array:
-        return f - x
-
-    constraint = LinearConstraint(A, lb=np.zeros(A.shape[0]), ub=np.full(A.shape[0], np.inf))
-
-    # x itself is a good warm start; if infeasible, SLSQP still handles it.
-    res = minimize(
-        fun,
-        x0=x.copy(),
-        jac=jac,
-        constraints=[constraint],
-        method="SLSQP",
-        options={
-            "ftol": cfg.tol,
-            "maxiter": cfg.max_iter,
-            "disp": False,
-        },
+    idx_train, idx_val = train_test_split(
+        idx_trainval,
+        test_size=val_size_from_trainval,
+        stratify=y[idx_trainval],
+        random_state=seed + 1,
     )
 
-    if not res.success:
-        # Fallback to trust-constr.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            res2 = minimize(
-                fun,
-                x0=res.x if np.all(np.isfinite(res.x)) else x.copy(),
-                jac=jac,
-                hess=lambda _: np.eye(T),
-                constraints=[constraint],
-                method="trust-constr",
-                options={
-                    "gtol": cfg.tol,
-                    "xtol": cfg.tol,
-                    "maxiter": cfg.max_iter,
-                    "verbose": 0,
-                },
-            )
-        if res2.success:
-            return np.asarray(res2.x, dtype=float)
-
-        warnings.warn(f"QP solver failed: {res.message}; fallback failed: {res2.message}")
-        return np.asarray(res.x, dtype=float)
-
-    return np.asarray(res.x, dtype=float)
-
-
-def project_admm(
-    x: Array,
-    tau: Array,
-    eps: Array,
-    cfg: ProjectionConfig,
-) -> Array:
-    """Approximate projection using ADMM.
-
-    Solves:
-        min_f 0.5||x-f||^2 + I_K(z), z = S D2 f,
-    where K = nonnegative orthant and S applies morphology signs.
-
-    This is efficient because the f-step uses a banded sparse system:
-        (I + rho B^T B) f = x + rho B^T (z-u).
-    """
-    T = x.size
-    D = sparse_second_difference_matrix(T)
-    signs = constraint_signs_by_index(T, tau, eps)
-    # B = S D
-    B = diags(signs, 0, shape=(T - 2, T - 2), format="csc") @ D
-
-    rho = cfg.admm_rho
-    lhs = eye(T, format="csc") + rho * (B.T @ B)
-    solve = factorized(lhs)
-
-    z = np.maximum(B @ x, 0.0)
-    u = np.zeros_like(z)
-    f = x.copy()
-
-    sqrt_m = math.sqrt(z.size)
-
-    for _ in range(cfg.max_iter):
-        z_old = z.copy()
-
-        rhs = x + rho * (B.T @ (z - u))
-        f = solve(rhs)
-
-        Bf = B @ f
-        z = np.maximum(Bf + u, 0.0)
-        u = u + Bf - z
-
-        primal = np.linalg.norm(Bf - z)
-        dual = rho * np.linalg.norm(B.T @ (z - z_old))
-
-        eps_pri = sqrt_m * cfg.admm_abs_tol + cfg.admm_rel_tol * max(np.linalg.norm(Bf), np.linalg.norm(z))
-        eps_dual = math.sqrt(T) * cfg.admm_abs_tol + cfg.admm_rel_tol * np.linalg.norm(rho * (B.T @ u))
-
-        if primal <= eps_pri and dual <= eps_dual:
-            break
-
-    return np.asarray(f, dtype=float)
-
-
-def morph_project(
-    x: Array,
-    P0: int,
-    proj_cfg: ProjectionConfig,
-    start_sign: int = 1,
-) -> Tuple[Array, Array, Dict[str, float]]:
-    """Compute waveform and residual for one signal."""
-    T = x.size
-    tau = tau_from_p0(T, P0)
-    eps = sign_pattern_for_tau(tau, start_sign=start_sign)
-
-    t0 = time.perf_counter()
-    if proj_cfg.method == "qp":
-        w = project_qp(x, tau, eps, proj_cfg)
-    elif proj_cfg.method == "admm":
-        w = project_admm(x, tau, eps, proj_cfg)
-    else:
-        raise ValueError(f"Unknown projection method: {proj_cfg.method}")
-
-    elapsed = time.perf_counter() - t0
-    r = x - w
-    info = {
-        "time_sec": elapsed,
-        "residual_norm": float(np.linalg.norm(r)),
-        "morph_index": float(np.linalg.norm(r) / (np.linalg.norm(x) + 1e-12)),
-        "n_inflections": int(len(tau)),
+    return {
+        "train": (X[idx_train], X_clean[idx_train], y[idx_train], idx_train),
+        "val": (X[idx_val], X_clean[idx_val], y[idx_val], idx_val),
+        "test": (X[idx_test], X_clean[idx_test], y[idx_test], idx_test),
     }
-    return w, r, info
-
-
-def morph_transform_dataset(
-    X: Array,
-    P0: int,
-    proj_cfg: ProjectionConfig,
-    desc: str = "morph",
-) -> Tuple[Array, Array, pd.DataFrame]:
-    """Project all rows in X."""
-    W = np.zeros_like(X, dtype=float)
-    R = np.zeros_like(X, dtype=float)
-    rows: List[Dict[str, float]] = []
-
-    for i in tqdm(range(X.shape[0]), desc=desc, leave=False):
-        w, r, info = morph_project(X[i], P0=P0, proj_cfg=proj_cfg)
-        W[i] = w
-        R[i] = r
-        info["sample_id"] = i
-        rows.append(info)
-
-    return W, R, pd.DataFrame(rows)
 
 
 # =============================================================================
-# Features and classifiers
+# Feature maps
 # =============================================================================
 
-def statistical_fft_features(X: Array, n_fft: int = 16) -> Array:
-    """Feature extractor for logistic regression.
-
-    Uses simple time-domain statistics and low-frequency FFT magnitudes.
-    """
-    mean = X.mean(axis=1)
-    std = X.std(axis=1)
-    minv = X.min(axis=1)
-    maxv = X.max(axis=1)
-    q10 = np.quantile(X, 0.10, axis=1)
-    q25 = np.quantile(X, 0.25, axis=1)
-    q50 = np.quantile(X, 0.50, axis=1)
-    q75 = np.quantile(X, 0.75, axis=1)
-    q90 = np.quantile(X, 0.90, axis=1)
-    energy = np.mean(X**2, axis=1)
-    rough = np.mean(np.diff(X, axis=1) ** 2, axis=1)
-    curvature = np.mean(np.diff(X, n=2, axis=1) ** 2, axis=1)
-
-    fft_mag = np.abs(np.fft.rfft(X, axis=1))[:, 1:n_fft + 1]
-    fft_mag = fft_mag / (np.linalg.norm(fft_mag, axis=1, keepdims=True) + 1e-12)
-
-    feats = np.column_stack([
-        mean, std, minv, maxv, q10, q25, q50, q75, q90, energy, rough, curvature, fft_mag
-    ])
-    return feats
-
-
-def feature_map(
+def extended_feature_map(
     X: Array,
-    mode: Literal["raw", "waveform", "wave_res"],
+    mode: FeatureMode,
+    model: Literal["LR", "1NN"],
     W: Optional[Array] = None,
     R: Optional[Array] = None,
-    model: Literal["LR", "1NN"] = "LR",
+    morph_index: Optional[Array] = None,
+    theta: Optional[float] = None,
 ) -> Array:
-    """Build features for a selected classifier.
+    """
+    Расширенные признаковые отображения.
 
-    For LR, use statistical + FFT features.
-    For 1NN, use raw vector-like representation.
+    raw:
+        x
+
+    waveform:
+        P_V x
+
+    residual:
+        x - P_V x
+
+    wave_res:
+        (P_V x, x - P_V x)
+
+    selective:
+        если M_V(x) <= theta, используем morphology-блок,
+        иначе raw-блок.
+
+    Для LR используются статистико-FFT признаки из базового файла.
+    Для 1NN используются сами векторы.
     """
     if mode == "raw":
-        Z = X
-    elif mode == "waveform":
-        if W is None:
-            raise ValueError("W is required for waveform mode")
-        Z = W
-    elif mode == "wave_res":
-        if W is None or R is None:
-            raise ValueError("W and R are required for wave_res mode")
-        Z = np.hstack([W, R])
-    else:
-        raise ValueError(f"Unknown feature mode: {mode}")
+        return base.feature_map(X, "raw", model=model)
 
-    if model == "LR":
-        if mode == "wave_res":
-            # Extract features separately from waveform and residual.
-            assert W is not None and R is not None
-            return np.hstack([
-                statistical_fft_features(W),
-                statistical_fft_features(R),
-                # A few morphology-specific scalars.
-                np.linalg.norm(R, axis=1, keepdims=True),
-                (np.linalg.norm(R, axis=1) / (np.linalg.norm(W + R, axis=1) + 1e-12)).reshape(-1, 1),
-            ])
-        return statistical_fft_features(Z)
+    if W is None or R is None:
+        raise ValueError(f"W and R are required for mode={mode}")
 
-    if model == "1NN":
-        return Z
+    if morph_index is None:
+        morph_index = np.linalg.norm(R, axis=1) / (np.linalg.norm(X, axis=1) + 1e-12)
 
-    raise ValueError(f"Unknown classifier model: {model}")
+    if mode == "waveform":
+        return base.feature_map(X, "waveform", W=W, R=R, model=model)
 
+    if mode == "wave_res":
+        return base.feature_map(X, "wave_res", W=W, R=R, model=model)
 
-def make_classifier(model: Literal["LR", "1NN"]):
-    if model == "LR":
-        return make_pipeline(
-            StandardScaler(),
-            LogisticRegression(
-                max_iter=5000,
-                C=1.0,
-                solver="lbfgs",
-                multi_class="auto",
-                random_state=0,
-            ),
+    if mode == "residual":
+        if model == "LR":
+            return np.hstack(
+                [
+                    base.statistical_fft_features(R),
+                    np.linalg.norm(R, axis=1, keepdims=True),
+                    morph_index.reshape(-1, 1),
+                ]
+            )
+
+        return R
+
+    if mode == "selective":
+        if theta is None:
+            raise ValueError("theta is required for selective mode")
+
+        gate = (morph_index <= theta).astype(float).reshape(-1, 1)
+
+        if model == "LR":
+            raw_feat = base.statistical_fft_features(X)
+            wave_feat = base.statistical_fft_features(W)
+            res_feat = base.statistical_fft_features(R)
+
+            raw_block = raw_feat * (1.0 - gate)
+            wave_block = wave_feat * gate
+            res_block = res_feat * gate
+
+            return np.hstack(
+                [
+                    raw_block,
+                    wave_block,
+                    res_block,
+                    morph_index.reshape(-1, 1),
+                    gate,
+                ]
+            )
+
+        raw_block = X * (1.0 - gate)
+        wave_block = W * gate
+        res_block = R * gate
+
+        return np.hstack(
+            [
+                raw_block,
+                wave_block,
+                res_block,
+                morph_index.reshape(-1, 1),
+                gate,
+            ]
         )
-    if model == "1NN":
-        return make_pipeline(
-            StandardScaler(),
-            KNeighborsClassifier(n_neighbors=1, metric="euclidean"),
-        )
-    raise ValueError(model)
+
+    raise ValueError(f"Unknown feature mode: {mode}")
 
 
 def evaluate_classifier(
@@ -593,9 +226,10 @@ def evaluate_classifier(
     y_test: Array,
     model: Literal["LR", "1NN"],
 ) -> Dict[str, float]:
-    clf = make_classifier(model)
+    clf = base.make_classifier(model)
     clf.fit(X_train_feat, y_train)
     pred = clf.predict(X_test_feat)
+
     return {
         "acc": float(accuracy_score(y_test, pred)),
         "macro_f1": float(f1_score(y_test, pred, average="macro")),
@@ -603,421 +237,981 @@ def evaluate_classifier(
 
 
 # =============================================================================
-# Experiments
+# P0 selection
 # =============================================================================
 
-def split_dataset(
-    X: Array,
-    X_clean: Array,
-    y: Array,
-    exp_cfg: ExperimentConfig,
-):
-    """Stratified train/val/test split."""
-    idx = np.arange(len(y))
-    idx_trainval, idx_test = train_test_split(
-        idx,
-        test_size=exp_cfg.test_size,
-        stratify=y,
-        random_state=exp_cfg.random_state,
-    )
-    idx_train, idx_val = train_test_split(
-        idx_trainval,
-        test_size=exp_cfg.val_size_from_trainval,
-        stratify=y[idx_trainval],
-        random_state=exp_cfg.random_state + 1,
-    )
-
-    def take(arr, ids):
-        return arr[ids]
-
-    return {
-        "train": (take(X, idx_train), take(X_clean, idx_train), y[idx_train], idx_train),
-        "val": (take(X, idx_val), take(X_clean, idx_val), y[idx_val], idx_val),
-        "test": (take(X, idx_test), take(X_clean, idx_test), y[idx_test], idx_test),
-    }
-
-
-def select_p0_by_validation(
+def select_p0_extended(
     X_train: Array,
     y_train: Array,
     X_val: Array,
     y_val: Array,
     p0_grid: Sequence[int],
-    proj_cfg: ProjectionConfig,
-    mode: Literal["waveform", "wave_res"],
+    proj_cfg: base.ProjectionConfig,
+    mode: FeatureMode,
     model: Literal["LR", "1NN"],
-    cache_dir: Optional[Path] = None,
-) -> Tuple[int, pd.DataFrame, Dict[int, Tuple[Array, Array, Array, Array]]]:
-    """Select P0 by validation macro-F1.
-
-    Returns selected P0, validation table and projection cache:
-        p0 -> (W_train, R_train, W_val, R_val)
+    out_dir: Path,
+    label: str,
+) -> Tuple[int, pd.DataFrame]:
     """
-    rows: List[Dict[str, float]] = []
-    projection_cache: Dict[int, Tuple[Array, Array, Array, Array]] = {}
+    Подбор P0 по validation macro-F1.
+    """
+    rows: List[dict] = []
 
     for P0 in p0_grid:
-        W_train, R_train, info_train = morph_transform_dataset(X_train, P0, proj_cfg, desc=f"P0={P0} train")
-        W_val, R_val, info_val = morph_transform_dataset(X_val, P0, proj_cfg, desc=f"P0={P0} val")
-        projection_cache[P0] = (W_train, R_train, W_val, R_val)
+        W_train, R_train, info_train = base.morph_transform_dataset(
+            X_train,
+            P0,
+            proj_cfg,
+            desc=f"{label}: P0={P0}, train",
+        )
 
-        F_train = feature_map(X_train, mode, W_train, R_train, model=model)
-        F_val = feature_map(X_val, mode, W_val, R_val, model=model)
-        metrics = evaluate_classifier(F_train, y_train, F_val, y_val, model=model)
+        W_val, R_val, info_val = base.morph_transform_dataset(
+            X_val,
+            P0,
+            proj_cfg,
+            desc=f"{label}: P0={P0}, val",
+        )
 
-        row = {
-            "P0": P0,
-            "mode": mode,
-            "model": model,
-            **metrics,
-            "mean_morph_index_train": float(info_train["morph_index"].mean()),
-            "mean_time_train": float(info_train["time_sec"].mean()),
-        }
-        rows.append(row)
+        mi_train = info_train["morph_index"].to_numpy()
+        mi_val = info_val["morph_index"].to_numpy()
 
-    table = pd.DataFrame(rows).sort_values(["macro_f1", "acc"], ascending=False)
-    best_p0 = int(table.iloc[0]["P0"])
+        F_train = extended_feature_map(
+            X_train,
+            mode,
+            model,
+            W_train,
+            R_train,
+            mi_train,
+        )
 
-    if cache_dir is not None:
-        table.to_csv(cache_dir / f"validation_{model}_{mode}.csv", index=False)
+        F_val = extended_feature_map(
+            X_val,
+            mode,
+            model,
+            W_val,
+            R_val,
+            mi_val,
+        )
 
-    return best_p0, table, projection_cache
+        metrics = evaluate_classifier(F_train, y_train, F_val, y_val, model)
+
+        rows.append(
+            {
+                "P0": P0,
+                "mode": mode,
+                "model": model,
+                **metrics,
+                "mean_morph_index_val": float(np.mean(mi_val)),
+                "mean_projection_time_val": float(info_val["time_sec"].mean()),
+            }
+        )
+
+    df = pd.DataFrame(rows).sort_values(["macro_f1", "acc"], ascending=False)
+    df.to_csv(out_dir / f"validation_{label}_{model}_{mode}.csv", index=False)
+
+    best_p0 = int(df.iloc[0]["P0"])
+    return best_p0, df
 
 
-def run_main_experiment(
-    data_cfg: DatasetConfig,
-    noise_cfg: NoiseConfig,
-    proj_cfg: ProjectionConfig,
-    exp_cfg: ExperimentConfig,
+# =============================================================================
+# Experiment 1: raw / waveform / residual / waveform+residual
+# =============================================================================
+
+def run_residual_only_experiment(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    proj_cfg: base.ProjectionConfig,
+    exp_cfg: base.ExperimentConfig,
     out_dir: Path,
-) -> Tuple[pd.DataFrame, Dict[str, object]]:
-    """Run main fixed-noise experiment."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    classes: Optional[Sequence[int]] = None,
+    name: str = "residual_only",
+) -> pd.DataFrame:
+    """
+    Сравнивает:
+        raw,
+        waveform,
+        residual,
+        waveform+residual.
 
-    X, X_clean, y = make_dataset(data_cfg, noise_cfg)
-    split = split_dataset(X, X_clean, y, exp_cfg)
+    Если classes=(0,1,2), получается эксперимент только на квазипериодических классах.
+    """
+    out_dir = ensure_dir(out_dir / name)
+
+    X, X_clean, y = base.make_dataset(data_cfg, noise_cfg)
+
+    if classes is not None:
+        X, X_clean, y = filter_classes(X, X_clean, y, classes)
+
+    split = split_arrays(
+        X,
+        X_clean,
+        y,
+        test_size=exp_cfg.test_size,
+        val_size_from_trainval=exp_cfg.val_size_from_trainval,
+        seed=exp_cfg.random_state,
+    )
 
     X_train, _, y_train, _ = split["train"]
     X_val, _, y_val, _ = split["val"]
-    X_test, X_clean_test, y_test, idx_test = split["test"]
+    X_test, _, y_test, _ = split["test"]
 
-    results: List[Dict[str, object]] = []
-    aux: Dict[str, object] = {"split": split}
+    results: List[dict] = []
 
     # Baselines
-    for model in ["1NN", "LR"]:
-        F_train = feature_map(X_train, "raw", model=model)
-        F_test = feature_map(X_test, "raw", model=model)
-        metrics = evaluate_classifier(F_train, y_train, F_test, y_test, model=model)
-        results.append({
-            "regime": "main",
-            "method": "baseline",
-            "model": model,
-            "features": "raw",
-            "P0": None,
-            **metrics,
-        })
+    for model in ["LR", "1NN"]:
+        F_train = extended_feature_map(X_train, "raw", model)
+        F_test = extended_feature_map(X_test, "raw", model)
 
-    # Morph modes: select P0 separately by validation.
-    for model, mode in [("1NN", "waveform"), ("LR", "waveform"), ("LR", "wave_res")]:
-        best_p0, val_table, cache = select_p0_by_validation(
-            X_train, y_train, X_val, y_val,
-            p0_grid=exp_cfg.p0_grid,
-            proj_cfg=proj_cfg,
-            mode=mode,
-            model=model,
-            cache_dir=out_dir,
+        metrics = evaluate_classifier(F_train, y_train, F_test, y_test, model)
+
+        results.append(
+            {
+                "experiment": name,
+                "classes": "all" if classes is None else ",".join(map(str, classes)),
+                "method": "baseline",
+                "model": model,
+                "features": "raw",
+                "P0": np.nan,
+                **metrics,
+            }
         )
 
-        # Re-project train+val as a larger training set using selected P0.
+    # Morphological modes
+    for model in ["LR", "1NN"]:
+        for mode in ["waveform", "residual", "wave_res"]:
+            best_p0, _ = select_p0_extended(
+                X_train,
+                y_train,
+                X_val,
+                y_val,
+                exp_cfg.p0_grid,
+                proj_cfg,
+                mode,
+                model,
+                out_dir,
+                label=name,
+            )
+
+            X_trainval = np.vstack([X_train, X_val])
+            y_trainval = np.concatenate([y_train, y_val])
+
+            W_trainval, R_trainval, info_trainval = base.morph_transform_dataset(
+                X_trainval,
+                best_p0,
+                proj_cfg,
+                desc=f"{name}: trainval, {mode}",
+            )
+
+            W_test, R_test, info_test = base.morph_transform_dataset(
+                X_test,
+                best_p0,
+                proj_cfg,
+                desc=f"{name}: test, {mode}",
+            )
+
+            mi_trainval = info_trainval["morph_index"].to_numpy()
+            mi_test = info_test["morph_index"].to_numpy()
+
+            F_trainval = extended_feature_map(
+                X_trainval,
+                mode,
+                model,
+                W_trainval,
+                R_trainval,
+                mi_trainval,
+            )
+
+            F_test = extended_feature_map(
+                X_test,
+                mode,
+                model,
+                W_test,
+                R_test,
+                mi_test,
+            )
+
+            metrics = evaluate_classifier(F_trainval, y_trainval, F_test, y_test, model)
+
+            results.append(
+                {
+                    "experiment": name,
+                    "classes": "all" if classes is None else ",".join(map(str, classes)),
+                    "method": "morph",
+                    "model": model,
+                    "features": mode,
+                    "P0": best_p0,
+                    **metrics,
+                    "mean_morph_index_test": float(np.mean(mi_test)),
+                    "mean_projection_time_test": float(info_test["time_sec"].mean()),
+                }
+            )
+
+    df = pd.DataFrame(results).sort_values("macro_f1", ascending=False)
+    df.to_csv(out_dir / f"{name}_results.csv", index=False)
+
+    plot_bar_results(
+        df,
+        out_dir / f"{name}_macro_f1.png",
+        title=name,
+    )
+
+    return df
+
+
+# =============================================================================
+# Experiment 2: quasi-periodic classes only
+# =============================================================================
+
+def run_qp_only_experiment(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    proj_cfg: base.ProjectionConfig,
+    exp_cfg: base.ExperimentConfig,
+    out_dir: Path,
+) -> pd.DataFrame:
+    """
+    Эксперимент только на классах 0,1,2.
+    """
+    return run_residual_only_experiment(
+        data_cfg=data_cfg,
+        noise_cfg=noise_cfg,
+        proj_cfg=proj_cfg,
+        exp_cfg=exp_cfg,
+        out_dir=out_dir,
+        classes=(0, 1, 2),
+        name="qp_only",
+    )
+
+
+# =============================================================================
+# Experiment 3: selective morphology
+# =============================================================================
+
+def select_p0_theta_selective(
+    X_train: Array,
+    y_train: Array,
+    X_val: Array,
+    y_val: Array,
+    p0_grid: Sequence[int],
+    theta_grid: Sequence[float],
+    proj_cfg: base.ProjectionConfig,
+    model: Literal["LR", "1NN"],
+    out_dir: Path,
+) -> Tuple[int, float, pd.DataFrame]:
+    """
+    Подбор P0 и theta для selective morphology.
+
+    Phi_theta(x):
+        if M_V(x) <= theta:
+            use morphology blocks
+        else:
+            use raw block
+    """
+    rows: List[dict] = []
+
+    for P0 in p0_grid:
+        W_train, R_train, info_train = base.morph_transform_dataset(
+            X_train,
+            P0,
+            proj_cfg,
+            desc=f"selective: P0={P0}, train",
+        )
+
+        W_val, R_val, info_val = base.morph_transform_dataset(
+            X_val,
+            P0,
+            proj_cfg,
+            desc=f"selective: P0={P0}, val",
+        )
+
+        mi_train = info_train["morph_index"].to_numpy()
+        mi_val = info_val["morph_index"].to_numpy()
+
+        for theta in theta_grid:
+            F_train = extended_feature_map(
+                X_train,
+                "selective",
+                model,
+                W_train,
+                R_train,
+                mi_train,
+                theta=theta,
+            )
+
+            F_val = extended_feature_map(
+                X_val,
+                "selective",
+                model,
+                W_val,
+                R_val,
+                mi_val,
+                theta=theta,
+            )
+
+            metrics = evaluate_classifier(F_train, y_train, F_val, y_val, model)
+
+            rows.append(
+                {
+                    "P0": P0,
+                    "theta": float(theta),
+                    "model": model,
+                    **metrics,
+                    "selected_fraction_train": float(np.mean(mi_train <= theta)),
+                    "selected_fraction_val": float(np.mean(mi_val <= theta)),
+                    "mean_morph_index_val": float(np.mean(mi_val)),
+                }
+            )
+
+    df = pd.DataFrame(rows).sort_values(["macro_f1", "acc"], ascending=False)
+    df.to_csv(out_dir / f"validation_selective_{model}.csv", index=False)
+
+    best = df.iloc[0]
+    return int(best["P0"]), float(best["theta"]), df
+
+
+def run_selective_experiment(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    proj_cfg: base.ProjectionConfig,
+    exp_cfg: base.ExperimentConfig,
+    out_dir: Path,
+) -> pd.DataFrame:
+    out_dir = ensure_dir(out_dir / "selective")
+
+    X, X_clean, y = base.make_dataset(data_cfg, noise_cfg)
+
+    split = split_arrays(
+        X,
+        X_clean,
+        y,
+        test_size=exp_cfg.test_size,
+        val_size_from_trainval=exp_cfg.val_size_from_trainval,
+        seed=exp_cfg.random_state,
+    )
+
+    X_train, _, y_train, _ = split["train"]
+    X_val, _, y_val, _ = split["val"]
+    X_test, _, y_test, _ = split["test"]
+
+    results: List[dict] = []
+
+    # Baselines
+    for model in ["LR", "1NN"]:
+        F_train = extended_feature_map(X_train, "raw", model)
+        F_test = extended_feature_map(X_test, "raw", model)
+
+        metrics = evaluate_classifier(F_train, y_train, F_test, y_test, model)
+
+        results.append(
+            {
+                "method": "baseline",
+                "model": model,
+                "features": "raw",
+                "P0": np.nan,
+                "theta": np.nan,
+                **metrics,
+            }
+        )
+
+    theta_grid = np.linspace(0.25, 0.95, 15)
+
+    for model in ["LR", "1NN"]:
+        best_p0, best_theta, _ = select_p0_theta_selective(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            exp_cfg.p0_grid,
+            theta_grid,
+            proj_cfg,
+            model,
+            out_dir,
+        )
+
         X_trainval = np.vstack([X_train, X_val])
         y_trainval = np.concatenate([y_train, y_val])
 
-        W_trainval, R_trainval, info_trainval = morph_transform_dataset(
-            X_trainval, best_p0, proj_cfg, desc=f"best P0={best_p0} trainval"
+        W_trainval, R_trainval, info_trainval = base.morph_transform_dataset(
+            X_trainval,
+            best_p0,
+            proj_cfg,
+            desc=f"selective: trainval, {model}",
         )
-        W_test, R_test, info_test = morph_transform_dataset(
-            X_test, best_p0, proj_cfg, desc=f"best P0={best_p0} test"
+
+        W_test, R_test, info_test = base.morph_transform_dataset(
+            X_test,
+            best_p0,
+            proj_cfg,
+            desc=f"selective: test, {model}",
         )
 
-        F_trainval = feature_map(X_trainval, mode, W_trainval, R_trainval, model=model)
-        F_test = feature_map(X_test, mode, W_test, R_test, model=model)
-        metrics = evaluate_classifier(F_trainval, y_trainval, F_test, y_test, model=model)
+        mi_trainval = info_trainval["morph_index"].to_numpy()
+        mi_test = info_test["morph_index"].to_numpy()
 
-        results.append({
-            "regime": "main",
-            "method": "morph",
-            "model": model,
-            "features": mode,
-            "P0": best_p0,
-            **metrics,
-            "mean_morph_index_test": float(info_test["morph_index"].mean()),
-            "mean_projection_time_sec": float(info_test["time_sec"].mean()),
-        })
+        F_trainval = extended_feature_map(
+            X_trainval,
+            "selective",
+            model,
+            W_trainval,
+            R_trainval,
+            mi_trainval,
+            theta=best_theta,
+        )
 
-        # Save per-sample morphology diagnostics for the most important mode.
-        info_test = info_test.copy()
-        info_test["y"] = y_test
-        info_test["idx"] = idx_test
-        info_test["features"] = mode
-        info_test["model"] = model
-        info_test["P0"] = best_p0
-        info_test.to_csv(out_dir / f"morph_diagnostics_test_{model}_{mode}.csv", index=False)
+        F_test = extended_feature_map(
+            X_test,
+            "selective",
+            model,
+            W_test,
+            R_test,
+            mi_test,
+            theta=best_theta,
+        )
 
-        aux[f"val_{model}_{mode}"] = val_table
-        aux[f"test_projection_{model}_{mode}"] = (W_test, R_test, info_test)
+        metrics = evaluate_classifier(F_trainval, y_trainval, F_test, y_test, model)
 
-    result_df = pd.DataFrame(results)
-    result_df.to_csv(out_dir / "main_results.csv", index=False)
+        results.append(
+            {
+                "method": "morph",
+                "model": model,
+                "features": "selective",
+                "P0": best_p0,
+                "theta": best_theta,
+                **metrics,
+                "selected_fraction_test": float(np.mean(mi_test <= best_theta)),
+                "mean_morph_index_test": float(np.mean(mi_test)),
+            }
+        )
 
-    return result_df, aux
+    df = pd.DataFrame(results).sort_values("macro_f1", ascending=False)
+    df.to_csv(out_dir / "selective_results.csv", index=False)
 
-
-def run_noise_grid_experiment(
-    data_cfg: DatasetConfig,
-    proj_cfg: ProjectionConfig,
-    exp_cfg: ExperimentConfig,
-    out_dir: Path,
-    sigma_grid: Sequence[float] = (0.15, 0.25, 0.35, 0.50),
-    p_imp_grid: Sequence[float] = (0.0, 0.01, 0.03),
-    fixed_A_imp: float = 3.5,
-    fixed_A_drift: float = 0.5,
-) -> pd.DataFrame:
-    """Run experiments over a noise parameter grid."""
-    rows: List[Dict[str, object]] = []
-
-    for sigma in sigma_grid:
-        for p_imp in p_imp_grid:
-            print(f"\n=== Noise grid: sigma={sigma}, p_imp={p_imp} ===")
-            noise_cfg = NoiseConfig(
-                sigma=sigma,
-                p_imp=p_imp,
-                A_imp=fixed_A_imp,
-                A_drift=fixed_A_drift,
-            )
-            subdir = out_dir / f"sigma_{sigma:.2f}_pimp_{p_imp:.2f}"
-            subdir.mkdir(parents=True, exist_ok=True)
-
-            result_df, _ = run_main_experiment(
-                data_cfg=data_cfg,
-                noise_cfg=noise_cfg,
-                proj_cfg=proj_cfg,
-                exp_cfg=exp_cfg,
-                out_dir=subdir,
-            )
-            for _, row in result_df.iterrows():
-                d = row.to_dict()
-                d["sigma"] = sigma
-                d["p_imp"] = p_imp
-                rows.append(d)
-
-    grid_df = pd.DataFrame(rows)
-    grid_df.to_csv(out_dir / "noise_grid_results.csv", index=False)
-
-    summary = (
-        grid_df
-        .groupby(["method", "model", "features"], dropna=False)[["acc", "macro_f1"]]
-        .mean()
-        .reset_index()
-        .sort_values("macro_f1", ascending=False)
+    plot_bar_results(
+        df,
+        out_dir / "selective_macro_f1.png",
+        title="Selective morphology",
     )
-    summary.to_csv(out_dir / "noise_grid_summary.csv", index=False)
 
-    return grid_df
+    plot_selective_validation_heatmaps(out_dir)
+
+    return df
+
+
+# =============================================================================
+# Experiment 4: projection correctness tests
+# =============================================================================
+
+def min_constraint_value(w: Array, P0: int) -> float:
+    """
+    Возвращает min_j (A_tau w)_j.
+    Для корректной проекции должно быть >= 0 с точностью численного метода.
+    """
+    T = w.size
+    tau = base.tau_from_p0(T, P0)
+    eps = base.sign_pattern_for_tau(tau)
+    A = base.build_constraint_matrix(T, tau, eps)
+    Aw = A @ w
+    return float(np.min(Aw))
+
+
+def run_projection_tests(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    proj_cfg: base.ProjectionConfig,
+    out_dir: Path,
+    P0: int = 40,
+    n_samples: int = 40,
+    n_pairs: int = 100,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Проверяет три свойства:
+
+    1. Выполнение ограничений:
+        A_tau w >= 0
+
+    2. Идемпотентность:
+        P(Px) = Px
+
+    3. Нерасширяемость:
+        ||Px - Py|| <= ||x - y||
+    """
+    out_dir = ensure_dir(out_dir / "projection_tests")
+
+    X, _, y = base.make_dataset(data_cfg, noise_cfg)
+
+    rng = np.random.default_rng(data_cfg.random_state + 999)
+    ids = rng.choice(np.arange(len(y)), size=min(n_samples, len(y)), replace=False)
+
+    rows: List[dict] = []
+    projections: Dict[int, Array] = {}
+
+    for idx in tqdm(ids, desc="projection tests"):
+        x = X[idx]
+
+        w, _, info = base.morph_project(x, P0=P0, proj_cfg=proj_cfg)
+        ww, _, _ = base.morph_project(w, P0=P0, proj_cfg=proj_cfg)
+
+        projections[int(idx)] = w
+
+        idemp_error = np.linalg.norm(ww - w) / (np.linalg.norm(w) + 1e-12)
+        min_aw = min_constraint_value(w, P0)
+
+        rows.append(
+            {
+                "sample_id": int(idx),
+                "class": int(y[idx]),
+                "P0": P0,
+                "method": proj_cfg.method,
+                "min_Aw": min_aw,
+                "constraint_violation": float(max(0.0, -min_aw)),
+                "idempotence_error": float(idemp_error),
+                "morph_index": float(info["morph_index"]),
+                "projection_time_sec": float(info["time_sec"]),
+            }
+        )
+
+    # Non-expansiveness
+    pair_rows: List[dict] = []
+    ids_list = list(map(int, ids))
+
+    for k in range(n_pairs):
+        i, j = rng.choice(ids_list, size=2, replace=False)
+
+        xi = X[i]
+        xj = X[j]
+
+        wi = projections[i]
+        wj = projections[j]
+
+        ratio = np.linalg.norm(wi - wj) / (np.linalg.norm(xi - xj) + 1e-12)
+
+        pair_rows.append(
+            {
+                "pair": k,
+                "sample_i": i,
+                "sample_j": j,
+                "nonexpansive_ratio": float(ratio),
+                "excess_over_1": float(max(0.0, ratio - 1.0)),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    pair_df = pd.DataFrame(pair_rows)
+
+    df.to_csv(out_dir / "projection_correctness.csv", index=False)
+    pair_df.to_csv(out_dir / "nonexpansiveness_pairs.csv", index=False)
+
+    summary = {
+        "method": proj_cfg.method,
+        "P0": P0,
+        "n_samples": int(len(df)),
+        "max_constraint_violation": float(df["constraint_violation"].max()),
+        "mean_constraint_violation": float(df["constraint_violation"].mean()),
+        "max_idempotence_error": float(df["idempotence_error"].max()),
+        "mean_idempotence_error": float(df["idempotence_error"].mean()),
+        "max_nonexpansive_ratio": float(pair_df["nonexpansive_ratio"].max()),
+        "mean_nonexpansive_ratio": float(pair_df["nonexpansive_ratio"].mean()),
+        "max_excess_over_1": float(pair_df["excess_over_1"].max()),
+    }
+
+    save_json(out_dir / "projection_tests_summary.json", summary)
+
+    plot_projection_tests(df, pair_df, out_dir)
+
+    return df, pair_df
+
+
+# =============================================================================
+# Experiment 5: QP vs ADMM
+# =============================================================================
+
+def run_compare_qp_admm(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    out_dir: Path,
+    P0: int = 40,
+    n_samples: int = 60,
+) -> pd.DataFrame:
+    """
+    Сравнивает QP и ADMM:
+    - относительное отличие waveform;
+    - время работы;
+    - нарушение ограничений;
+    - morph index.
+    """
+    out_dir = ensure_dir(out_dir / "compare_qp_admm")
+
+    X, _, y = base.make_dataset(data_cfg, noise_cfg)
+
+    rng = np.random.default_rng(data_cfg.random_state + 1234)
+    ids = rng.choice(np.arange(len(y)), size=min(n_samples, len(y)), replace=False)
+
+    qp_cfg = base.ProjectionConfig(method="qp", max_iter=1000, tol=1e-8)
+    admm_cfg = base.ProjectionConfig(method="admm", max_iter=2000, admm_rho=10.0)
+
+    rows: List[dict] = []
+
+    for idx in tqdm(ids, desc="QP vs ADMM"):
+        x = X[idx]
+
+        w_qp, _, info_qp = base.morph_project(x, P0=P0, proj_cfg=qp_cfg)
+        w_admm, _, info_admm = base.morph_project(x, P0=P0, proj_cfg=admm_cfg)
+
+        rel_diff = np.linalg.norm(w_qp - w_admm) / (np.linalg.norm(w_qp) + 1e-12)
+
+        violation_qp = max(0.0, -min_constraint_value(w_qp, P0))
+        violation_admm = max(0.0, -min_constraint_value(w_admm, P0))
+
+        rows.append(
+            {
+                "sample_id": int(idx),
+                "class": int(y[idx]),
+                "P0": P0,
+                "relative_waveform_difference": float(rel_diff),
+                "time_qp_sec": float(info_qp["time_sec"]),
+                "time_admm_sec": float(info_admm["time_sec"]),
+                "speedup_qp_over_admm": float(info_qp["time_sec"] / (info_admm["time_sec"] + 1e-12)),
+                "constraint_violation_qp": float(violation_qp),
+                "constraint_violation_admm": float(violation_admm),
+                "morph_index_qp": float(info_qp["morph_index"]),
+                "morph_index_admm": float(info_admm["morph_index"]),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    df.to_csv(out_dir / "qp_vs_admm_projection.csv", index=False)
+
+    summary = df.mean(numeric_only=True).to_frame("mean")
+    summary["max"] = df.max(numeric_only=True)
+    summary.to_csv(out_dir / "qp_vs_admm_summary.csv")
+
+    plot_qp_admm(df, out_dir)
+
+    return df
+
+
+# =============================================================================
+# Experiment 6: extended noise grid
+# =============================================================================
+
+def run_noise_grid_extended(
+    data_cfg: base.DatasetConfig,
+    proj_cfg: base.ProjectionConfig,
+    exp_cfg: base.ExperimentConfig,
+    out_dir: Path,
+    sigma_grid: Sequence[float] = (0.15, 0.25, 0.35, 0.50, 0.70, 1.00),
+    p_imp_grid: Sequence[float] = (0.00, 0.01, 0.03, 0.05, 0.10),
+    A_drift_grid: Sequence[float] = (0.5,),
+) -> pd.DataFrame:
+    """
+    Расширенная сетка шумов.
+
+    Для скорости сравниваются только LR:
+        raw,
+        waveform,
+        residual,
+        waveform+residual.
+    """
+    out_dir = ensure_dir(out_dir / "noise_grid_extended")
+
+    all_rows: List[pd.DataFrame] = []
+
+    for A_drift in A_drift_grid:
+        for sigma in sigma_grid:
+            for p_imp in p_imp_grid:
+                print(f"\n=== sigma={sigma}, p_imp={p_imp}, A_drift={A_drift} ===")
+
+                noise_cfg = base.NoiseConfig(
+                    sigma=float(sigma),
+                    p_imp=float(p_imp),
+                    A_imp=3.5,
+                    A_drift=float(A_drift),
+                )
+
+                df = run_residual_only_lr_fast(
+                    data_cfg=data_cfg,
+                    noise_cfg=noise_cfg,
+                    proj_cfg=proj_cfg,
+                    exp_cfg=exp_cfg,
+                    out_dir=out_dir,
+                    tag=f"sigma_{sigma:.2f}_pimp_{p_imp:.2f}_drift_{A_drift:.2f}",
+                )
+
+                df["sigma"] = sigma
+                df["p_imp"] = p_imp
+                df["A_drift"] = A_drift
+
+                all_rows.append(df)
+
+    result = pd.concat(all_rows, ignore_index=True)
+    result.to_csv(out_dir / "noise_grid_extended_results.csv", index=False)
+
+    result_delta = add_delta_to_noise_grid(result)
+    result_delta.to_csv(out_dir / "noise_grid_extended_with_delta.csv", index=False)
+
+    plot_noise_heatmaps(result_delta, out_dir)
+
+    return result
+
+
+def run_residual_only_lr_fast(
+    data_cfg: base.DatasetConfig,
+    noise_cfg: base.NoiseConfig,
+    proj_cfg: base.ProjectionConfig,
+    exp_cfg: base.ExperimentConfig,
+    out_dir: Path,
+    tag: str,
+) -> pd.DataFrame:
+    X, X_clean, y = base.make_dataset(data_cfg, noise_cfg)
+
+    split = split_arrays(
+        X,
+        X_clean,
+        y,
+        test_size=exp_cfg.test_size,
+        val_size_from_trainval=exp_cfg.val_size_from_trainval,
+        seed=exp_cfg.random_state,
+    )
+
+    X_train, _, y_train, _ = split["train"]
+    X_val, _, y_val, _ = split["val"]
+    X_test, _, y_test, _ = split["test"]
+
+    results: List[dict] = []
+
+    F_train = extended_feature_map(X_train, "raw", "LR")
+    F_test = extended_feature_map(X_test, "raw", "LR")
+
+    metrics = evaluate_classifier(F_train, y_train, F_test, y_test, "LR")
+
+    results.append(
+        {
+            "method": "baseline",
+            "model": "LR",
+            "features": "raw",
+            "P0": np.nan,
+            **metrics,
+        }
+    )
+
+    for mode in ["waveform", "residual", "wave_res"]:
+        best_p0, _ = select_p0_extended(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            exp_cfg.p0_grid,
+            proj_cfg,
+            mode,
+            "LR",
+            out_dir,
+            label=f"grid_{tag}",
+        )
+
+        X_trainval = np.vstack([X_train, X_val])
+        y_trainval = np.concatenate([y_train, y_val])
+
+        W_trainval, R_trainval, info_trainval = base.morph_transform_dataset(
+            X_trainval,
+            best_p0,
+            proj_cfg,
+            desc=f"grid {tag}: trainval {mode}",
+        )
+
+        W_test, R_test, info_test = base.morph_transform_dataset(
+            X_test,
+            best_p0,
+            proj_cfg,
+            desc=f"grid {tag}: test {mode}",
+        )
+
+        mi_trainval = info_trainval["morph_index"].to_numpy()
+        mi_test = info_test["morph_index"].to_numpy()
+
+        F_trainval = extended_feature_map(
+            X_trainval,
+            mode,
+            "LR",
+            W_trainval,
+            R_trainval,
+            mi_trainval,
+        )
+
+        F_test = extended_feature_map(
+            X_test,
+            mode,
+            "LR",
+            W_test,
+            R_test,
+            mi_test,
+        )
+
+        metrics = evaluate_classifier(F_trainval, y_trainval, F_test, y_test, "LR")
+
+        results.append(
+            {
+                "method": "morph",
+                "model": "LR",
+                "features": mode,
+                "P0": best_p0,
+                **metrics,
+                "mean_morph_index_test": float(np.mean(mi_test)),
+            }
+        )
+
+    return pd.DataFrame(results)
+
+
+def add_delta_to_noise_grid(df: pd.DataFrame) -> pd.DataFrame:
+    rows: List[dict] = []
+
+    for key, sub in df.groupby(["sigma", "p_imp", "A_drift"]):
+        baseline = sub[(sub["method"] == "baseline") & (sub["features"] == "raw")]
+
+        if baseline.empty:
+            continue
+
+        raw_f1 = float(baseline.iloc[0]["macro_f1"])
+
+        for _, row in sub.iterrows():
+            d = row.to_dict()
+            d["delta_macro_f1_vs_raw"] = float(row["macro_f1"] - raw_f1)
+            rows.append(d)
+
+    return pd.DataFrame(rows)
 
 
 # =============================================================================
 # Plots
 # =============================================================================
 
-def plot_validation_curves(out_dir: Path) -> None:
-    """Plot validation macro-F1 as a function of P0 for all saved validation CSVs."""
-    csvs = sorted(out_dir.glob("validation_*.csv"))
-    if not csvs:
-        return
+def plot_bar_results(df: pd.DataFrame, path: Path, title: str) -> None:
+    dfp = df.copy()
+    dfp["label"] = (
+        dfp["method"].astype(str)
+        + " | "
+        + dfp["model"].astype(str)
+        + " | "
+        + dfp["features"].astype(str)
+    )
 
-    plt.figure(figsize=(9, 5))
-    for csv in csvs:
-        df = pd.read_csv(csv).sort_values("P0")
-        label = csv.stem.replace("validation_", "")
-        plt.plot(df["P0"], df["macro_f1"], marker="o", label=label)
+    dfp = dfp.sort_values("macro_f1", ascending=True)
 
-    plt.xlabel(r"$P_0$")
-    plt.ylabel("Validation macro-F1")
-    plt.title(r"Selection of morphology parameter $P_0$")
-    plt.legend()
-    plt.grid(True, alpha=0.3)
+    plt.figure(figsize=(10, max(4, 0.45 * len(dfp))))
+    plt.barh(dfp["label"], dfp["macro_f1"])
+    plt.xlabel("Test macro-F1")
+    plt.title(title)
+    plt.grid(True, axis="x", alpha=0.3)
     plt.tight_layout()
-    plt.savefig(out_dir / "validation_curves_P0.png", dpi=200)
+    plt.savefig(path, dpi=200)
     plt.close()
 
 
-def plot_morph_index_by_class(out_dir: Path) -> None:
-    """Plot M_V(x) distribution by class from diagnostics CSV files."""
-    csvs = sorted(out_dir.glob("morph_diagnostics_test_*.csv"))
-    for csv in csvs:
+def plot_selective_validation_heatmaps(out_dir: Path) -> None:
+    for csv in out_dir.glob("validation_selective_*.csv"):
         df = pd.read_csv(csv)
-        if "morph_index" not in df.columns:
+
+        if df.empty:
             continue
 
-        plt.figure(figsize=(8, 5))
-        labels = sorted(df["y"].unique())
-        data = [df.loc[df["y"] == c, "morph_index"].values for c in labels]
-        plt.boxplot(data, labels=[str(c) for c in labels])
-        plt.xlabel("Class")
-        plt.ylabel(r"$M_V(x)=||x-P_Vx||/||x||$")
-        plt.title(f"Morphological applicability index: {csv.stem}")
-        plt.grid(True, alpha=0.3)
+        pivot = df.pivot_table(
+            index="theta",
+            columns="P0",
+            values="macro_f1",
+            aggfunc="mean",
+        )
+
+        plt.figure(figsize=(9, 5))
+        plt.imshow(pivot.values, aspect="auto", origin="lower")
+        plt.colorbar(label="Validation macro-F1")
+        plt.xticks(np.arange(len(pivot.columns)), pivot.columns)
+        plt.yticks(np.arange(len(pivot.index)), [f"{v:.2f}" for v in pivot.index])
+        plt.xlabel(r"$P_0$")
+        plt.ylabel(r"$\theta$")
+        plt.title(csv.stem)
         plt.tight_layout()
-        plt.savefig(out_dir / f"{csv.stem}_morph_index_by_class.png", dpi=200)
+        plt.savefig(out_dir / f"{csv.stem}_heatmap.png", dpi=200)
         plt.close()
 
 
-def plot_noise_grid(out_dir: Path) -> None:
-    """Plot macro-F1 versus sigma for each p_imp and method."""
-    csv = out_dir / "noise_grid_results.csv"
-    if not csv.exists():
-        return
-
-    df = pd.read_csv(csv)
-    df["label"] = df["method"].astype(str) + " | " + df["model"].astype(str) + " | " + df["features"].astype(str)
-
-    for p_imp, sub in df.groupby("p_imp"):
-        plt.figure(figsize=(10, 6))
-        for label, d in sub.groupby("label"):
-            d = d.sort_values("sigma")
-            plt.plot(d["sigma"], d["macro_f1"], marker="o", label=label)
-
-        plt.xlabel(r"$\sigma$")
-        plt.ylabel("Test macro-F1")
-        plt.title(rf"Noise stability, $p_{{imp}}={p_imp}$")
-        plt.legend(fontsize=8)
-        plt.grid(True, alpha=0.3)
-        plt.tight_layout()
-        plt.savefig(out_dir / f"noise_grid_pimp_{p_imp:.2f}.png", dpi=200)
-        plt.close()
-
-
-def plot_example_projection(
-    out_dir: Path,
-    data_cfg: DatasetConfig,
-    noise_cfg: NoiseConfig,
-    proj_cfg: ProjectionConfig,
-    P0: int = 40,
-    class_id: int = 0,
-) -> None:
-    """Plot clean/noisy/waveform/residual example."""
-    rng = np.random.default_rng(data_cfg.random_state + 123)
-    clean = generate_clean_signal(class_id, data_cfg.T, rng)
-    noisy, _ = add_noise(clean, noise_cfg, rng)
-    w, r, info = morph_project(noisy, P0=P0, proj_cfg=proj_cfg)
-
-    t = np.arange(data_cfg.T)
-    plt.figure(figsize=(11, 5))
-    plt.plot(t, clean, label="clean")
-    plt.plot(t, noisy, label="noisy", alpha=0.65)
-    plt.plot(t, w, label="waveform")
-    plt.xlabel("t")
-    plt.ylabel("signal")
-    plt.title(f"Morphological projection example, class={class_id}, P0={P0}")
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(out_dir / "example_clean_noisy_waveform.png", dpi=200)
-    plt.close()
-
-    plt.figure(figsize=(11, 4))
-    plt.plot(t, r, label="residual")
-    plt.xlabel("t")
-    plt.ylabel("residual")
-    plt.title(rf"Residual, $M_V(x)={info['morph_index']:.3f}$")
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(out_dir / "example_residual.png", dpi=200)
-    plt.close()
-
-
-def plot_runtime_scaling(
-    out_dir: Path,
-    proj_cfg: ProjectionConfig,
-    P0: int = 40,
-    T_grid: Sequence[int] = (50, 100, 150, 200, 300, 400),
-    repeats: int = 3,
-) -> pd.DataFrame:
-    """Estimate runtime scaling of one projection."""
-    rng = np.random.default_rng(123)
-    rows = []
-    for T in T_grid:
-        for rep in range(repeats):
-            clean = generate_clean_signal(0, T, rng)
-            noisy, _ = add_noise(clean, NoiseConfig(), rng)
-            _, _, info = morph_project(noisy, P0=min(P0, max(8, T // 2)), proj_cfg=proj_cfg)
-            rows.append({"T": T, "repeat": rep, "time_sec": info["time_sec"]})
-    df = pd.DataFrame(rows)
-    df.to_csv(out_dir / "runtime_scaling.csv", index=False)
-
-    summary = df.groupby("T")["time_sec"].agg(["mean", "std"]).reset_index()
+def plot_projection_tests(df: pd.DataFrame, pair_df: pd.DataFrame, out_dir: Path) -> None:
     plt.figure(figsize=(8, 5))
-    plt.errorbar(summary["T"], summary["mean"], yerr=summary["std"], marker="o", capsize=4)
-    plt.xlabel("T")
-    plt.ylabel("Projection time, sec")
-    plt.title(f"Runtime scaling: method={proj_cfg.method}")
+    plt.hist(df["idempotence_error"], bins=25)
+    plt.xlabel(r"$\|P(Px)-Px\|/\|Px\|$")
+    plt.ylabel("count")
+    plt.title("Idempotence error")
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(out_dir / "runtime_scaling.png", dpi=200)
+    plt.savefig(out_dir / "idempotence_error_hist.png", dpi=200)
     plt.close()
 
-    return df
+    plt.figure(figsize=(8, 5))
+    plt.hist(pair_df["nonexpansive_ratio"], bins=25)
+    plt.axvline(1.0, linestyle="--")
+    plt.xlabel(r"$\|Px-Py\|/\|x-y\|$")
+    plt.ylabel("count")
+    plt.title("Non-expansiveness check")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(out_dir / "nonexpansiveness_ratio_hist.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.hist(df["constraint_violation"], bins=25)
+    plt.xlabel(r"$\max(0,-\min_j(Aw)_j)$")
+    plt.ylabel("count")
+    plt.title("Constraint violation")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(out_dir / "constraint_violation_hist.png", dpi=200)
+    plt.close()
 
 
-# =============================================================================
-# Report
-# =============================================================================
+def plot_qp_admm(df: pd.DataFrame, out_dir: Path) -> None:
+    plt.figure(figsize=(8, 5))
+    plt.hist(df["relative_waveform_difference"], bins=25)
+    plt.xlabel(r"$\|w_{QP}-w_{ADMM}\|/\|w_{QP}\|$")
+    plt.ylabel("count")
+    plt.title("QP vs ADMM waveform difference")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(out_dir / "qp_vs_admm_difference_hist.png", dpi=200)
+    plt.close()
 
-def save_config(
-    out_dir: Path,
-    data_cfg: DatasetConfig,
-    noise_cfg: NoiseConfig,
-    proj_cfg: ProjectionConfig,
-    exp_cfg: ExperimentConfig,
-) -> None:
-    cfg = {
-        "dataset": asdict(data_cfg),
-        "noise": asdict(noise_cfg),
-        "projection": asdict(proj_cfg),
-        "experiment": asdict(exp_cfg),
-    }
-    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    plt.figure(figsize=(7, 5))
+    plt.boxplot([df["time_qp_sec"], df["time_admm_sec"]], labels=["QP", "ADMM"])
+    plt.ylabel("projection time, sec")
+    plt.title("Projection time: QP vs ADMM")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(out_dir / "qp_vs_admm_time_boxplot.png", dpi=200)
+    plt.close()
 
 
-def write_markdown_report(out_dir: Path) -> None:
-    """Create a compact Markdown report linking generated tables and plots."""
-    lines = [
-        "# Morphological time-series experiments",
-        "",
-        "## Main tables",
-        "",
-        "- `main_results.csv`: fixed-noise main experiment.",
-        "- `noise_grid_results.csv`: full noise-grid results, if grid was enabled.",
-        "- `noise_grid_summary.csv`: averaged metrics over the noise grid, if grid was enabled.",
-        "",
-        "## Important plots",
-        "",
-        "- `validation_curves_P0.png`: validation macro-F1 versus morphology parameter P0.",
-        "- `example_clean_noisy_waveform.png`: example of clean/noisy/waveform.",
-        "- `example_residual.png`: residual and morphological index.",
-        "- `*_morph_index_by_class.png`: applicability index by class.",
-        "- `noise_grid_pimp_*.png`: noise stability curves.",
-        "- `runtime_scaling.png`: projection runtime scaling.",
-        "",
-        "## Mathematical interpretation",
-        "",
-        "The projection P_V is non-expansive, so it does not amplify L2 perturbations.",
-        "Waveform-only may lose class-discriminative information because x -> P_V x is not injective.",
-        "Waveform+residual preserves the original signal because x = P_V x + (x - P_V x).",
-    ]
-    (out_dir / "README_RESULTS.md").write_text("\n".join(lines), encoding="utf-8")
+def plot_noise_heatmaps(df_delta: pd.DataFrame, out_dir: Path) -> None:
+    for A_drift, sub0 in df_delta.groupby("A_drift"):
+        for feature, sub in sub0.groupby("features"):
+            if feature == "raw":
+                continue
+
+            pivot = sub.pivot_table(
+                index="p_imp",
+                columns="sigma",
+                values="delta_macro_f1_vs_raw",
+                aggfunc="mean",
+            )
+
+            plt.figure(figsize=(8, 5))
+            plt.imshow(pivot.values, aspect="auto", origin="lower")
+            plt.colorbar(label=r"$\Delta$ macro-F1 vs LR(raw)")
+            plt.xticks(np.arange(len(pivot.columns)), pivot.columns)
+            plt.yticks(np.arange(len(pivot.index)), pivot.index)
+            plt.xlabel(r"$\sigma$")
+            plt.ylabel(r"$p_{imp}$")
+            plt.title(f"{feature}, A_drift={A_drift}")
+            plt.tight_layout()
+            plt.savefig(out_dir / f"heatmap_delta_{feature}_drift_{A_drift:.2f}.png", dpi=200)
+            plt.close()
 
 
 # =============================================================================
@@ -1025,90 +1219,184 @@ def write_markdown_report(out_dir: Path) -> None:
 # =============================================================================
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Morphological filtering and classification experiments.")
-    parser.add_argument("--out", type=str, default="results", help="Output directory.")
-    parser.add_argument("--method", type=str, choices=["qp", "admm"], default="qp", help="Projection method.")
-    parser.add_argument("--T", type=int, default=200, help="Time-series length.")
-    parser.add_argument("--n-per-class", type=int, default=80, help="Samples per class.")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser = argparse.ArgumentParser(description="Extended morphology experiments.")
 
-    parser.add_argument("--sigma", type=float, default=0.35, help="Gaussian noise level.")
-    parser.add_argument("--p-imp", type=float, default=0.02, help="Impulse probability.")
-    parser.add_argument("--A-imp", type=float, default=3.5, help="Impulse amplitude.")
-    parser.add_argument("--A-drift", type=float, default=0.5, help="Drift amplitude.")
+    parser.add_argument(
+        "--experiment",
+        type=str,
+        default="all",
+        choices=[
+            "all",
+            "qp_only",
+            "residual_only",
+            "selective",
+            "projection_tests",
+            "compare_qp_admm",
+            "noise_grid_extended",
+        ],
+    )
 
-    parser.add_argument("--p0-grid", type=str, default="28,32,36,40,44,48,52,56,64", help="Comma-separated P0 grid.")
+    parser.add_argument("--out", type=str, default="results_extended")
+    parser.add_argument("--method", type=str, choices=["qp", "admm"], default="qp")
 
-    parser.add_argument("--max-iter", type=int, default=1000, help="Max iterations for projection solver.")
-    parser.add_argument("--tol", type=float, default=1e-7, help="QP tolerance.")
-    parser.add_argument("--admm-rho", type=float, default=10.0, help="ADMM rho parameter.")
+    parser.add_argument("--T", type=int, default=200)
+    parser.add_argument("--n-per-class", type=int, default=80)
+    parser.add_argument("--seed", type=int, default=42)
 
-    parser.add_argument("--run-grid", action="store_true", help="Run noise-grid experiment.")
-    parser.add_argument("--runtime", action="store_true", help="Run runtime scaling experiment.")
+    parser.add_argument("--sigma", type=float, default=0.35)
+    parser.add_argument("--p-imp", type=float, default=0.02)
+    parser.add_argument("--A-imp", type=float, default=3.5)
+    parser.add_argument("--A-drift", type=float, default=0.5)
+
+    parser.add_argument(
+        "--p0-grid",
+        type=str,
+        default="28,32,36,40,44,48,52,56,64",
+    )
+
+    parser.add_argument("--max-iter", type=int, default=1000)
+    parser.add_argument("--tol", type=float, default=1e-7)
+    parser.add_argument("--admm-rho", type=float, default=10.0)
+
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    out_dir = ensure_dir(Path(args.out))
 
     p0_grid = tuple(int(x.strip()) for x in args.p0_grid.split(",") if x.strip())
 
-    data_cfg = DatasetConfig(
+    data_cfg = base.DatasetConfig(
         T=args.T,
         n_per_class=args.n_per_class,
         random_state=args.seed,
     )
-    noise_cfg = NoiseConfig(
+
+    noise_cfg = base.NoiseConfig(
         sigma=args.sigma,
         p_imp=args.p_imp,
         A_imp=args.A_imp,
         A_drift=args.A_drift,
     )
-    proj_cfg = ProjectionConfig(
+
+    proj_cfg = base.ProjectionConfig(
         method=args.method,
         max_iter=args.max_iter,
         tol=args.tol,
         admm_rho=args.admm_rho,
     )
-    exp_cfg = ExperimentConfig(
+
+    exp_cfg = base.ExperimentConfig(
         p0_grid=p0_grid,
         random_state=args.seed,
     )
 
-    save_config(out_dir, data_cfg, noise_cfg, proj_cfg, exp_cfg)
+    save_json(
+        out_dir / "extended_config.json",
+        {
+            "dataset": asdict(data_cfg),
+            "noise": asdict(noise_cfg),
+            "projection": asdict(proj_cfg),
+            "experiment": asdict(exp_cfg),
+            "selected_experiment": args.experiment,
+        },
+    )
 
-    print("Running main experiment...")
-    main_results, _ = run_main_experiment(data_cfg, noise_cfg, proj_cfg, exp_cfg, out_dir)
-    print("\nMain results:")
-    print(main_results.to_string(index=False))
+    print(f"Output directory: {out_dir.resolve()}")
 
-    print("\nCreating plots...")
-    plot_validation_curves(out_dir)
-    plot_morph_index_by_class(out_dir)
-    plot_example_projection(out_dir, data_cfg, noise_cfg, proj_cfg, P0=40, class_id=0)
-
-    if args.run_grid:
-        print("\nRunning noise-grid experiment...")
-        grid_df = run_noise_grid_experiment(data_cfg, proj_cfg, exp_cfg, out_dir)
-        print("\nNoise-grid summary:")
-        summary = (
-            grid_df
-            .groupby(["method", "model", "features"], dropna=False)[["acc", "macro_f1"]]
-            .mean()
-            .reset_index()
-            .sort_values("macro_f1", ascending=False)
+    if args.experiment in ("all", "projection_tests"):
+        print("\n>>> projection_tests")
+        df, pair_df = run_projection_tests(
+            data_cfg=data_cfg,
+            noise_cfg=noise_cfg,
+            proj_cfg=proj_cfg,
+            out_dir=out_dir,
         )
-        print(summary.to_string(index=False))
-        plot_noise_grid(out_dir)
+        print(df.describe(include="all").to_string())
+        print(pair_df.describe(include="all").to_string())
 
-    if args.runtime:
-        print("\nRunning runtime scaling experiment...")
-        plot_runtime_scaling(out_dir, proj_cfg)
+    if args.experiment in ("all", "residual_only"):
+        print("\n>>> residual_only")
+        df = run_residual_only_experiment(
+            data_cfg=data_cfg,
+            noise_cfg=noise_cfg,
+            proj_cfg=proj_cfg,
+            exp_cfg=exp_cfg,
+            out_dir=out_dir,
+        )
+        print(df.to_string(index=False))
 
-    write_markdown_report(out_dir)
-    print(f"\nDone. Results saved to: {out_dir.resolve()}")
+    if args.experiment in ("all", "qp_only"):
+        print("\n>>> qp_only")
+        df = run_qp_only_experiment(
+            data_cfg=data_cfg,
+            noise_cfg=noise_cfg,
+            proj_cfg=proj_cfg,
+            exp_cfg=exp_cfg,
+            out_dir=out_dir,
+        )
+        print(df.to_string(index=False))
+
+    if args.experiment in ("all", "selective"):
+        print("\n>>> selective")
+        df = run_selective_experiment(
+            data_cfg=data_cfg,
+            noise_cfg=noise_cfg,
+            proj_cfg=proj_cfg,
+            exp_cfg=exp_cfg,
+            out_dir=out_dir,
+        )
+        print(df.to_string(index=False))
+
+    if args.experiment in ("all", "compare_qp_admm"):
+        print("\n>>> compare_qp_admm")
+        df = run_compare_qp_admm(
+            data_cfg=data_cfg,
+            noise_cfg=noise_cfg,
+            out_dir=out_dir,
+        )
+        print(df.describe(include="all").to_string())
+
+    if args.experiment == "noise_grid_extended":
+        print("\n>>> noise_grid_extended")
+        df = run_noise_grid_extended(
+            data_cfg=data_cfg,
+            proj_cfg=proj_cfg,
+            exp_cfg=exp_cfg,
+            out_dir=out_dir,
+        )
+        print(
+            df.groupby(["method", "model", "features"])[["acc", "macro_f1"]]
+            .mean()
+            .to_string()
+        )
+
+    readme = """# Extended morphology experiments
+
+Generated folders:
+
+- projection_tests/
+- residual_only/
+- qp_only/
+- selective/
+- compare_qp_admm/
+- noise_grid_extended/
+
+Most important CSV files:
+
+- projection_tests/projection_tests_summary.json
+- residual_only/residual_only_results.csv
+- qp_only/qp_only_results.csv
+- selective/selective_results.csv
+- compare_qp_admm/qp_vs_admm_summary.csv
+- noise_grid_extended/noise_grid_extended_with_delta.csv
+"""
+
+    (out_dir / "README_EXTENDED_RESULTS.md").write_text(readme, encoding="utf-8")
+
+    print("\nDone.")
 
 
 if __name__ == "__main__":
