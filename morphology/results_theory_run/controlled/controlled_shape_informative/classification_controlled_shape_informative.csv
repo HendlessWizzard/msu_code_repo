@@ -1,0 +1,11 @@
+tag,method,model,features,P0,theta,acc,macro_f1,mean_M_test,median_M_test,mean_projection_time_test,selected_fraction_test
+controlled_shape_informative,baseline,LR,raw,,,1.0,1.0,,,,
+controlled_shape_informative,morph,LR,waveform,28.0,,1.0,1.0,0.7001913139901872,0.7086825863080926,0.022756879999989602,
+controlled_shape_informative,morph,LR,wave_res,28.0,,1.0,1.0,0.7001913139901872,0.7086825863080926,0.022381288333334245,
+controlled_shape_informative,morph,LR,selective,28.0,0.2,1.0,1.0,0.7001913139901872,,,0.0
+controlled_shape_informative,baseline,1NN,raw,,,1.0,1.0,,,,
+controlled_shape_informative,morph,1NN,waveform,28.0,,1.0,1.0,0.7001913139901872,0.7086825863080926,0.022465253333367248,
+controlled_shape_informative,morph,1NN,wave_res,28.0,,1.0,1.0,0.7001913139901872,0.7086825863080926,0.02282988999999134,
+controlled_shape_informative,morph,1NN,selective,28.0,0.2,1.0,1.0,0.7001913139901872,,,0.0
+controlled_shape_informative,morph,LR,residual,52.0,,0.9833333333333333,0.9833229101521784,0.8083006935969205,0.8311998098029636,0.02290739333334765,
+controlled_shape_informative,morph,1NN,residual,64.0,,0.9833333333333333,0.9833229101521784,0.8565252199360718,0.8691438055812238,0.023214888333332812,

@@ -1,0 +1,35 @@
+{
+  "experiment": "all",
+  "dataset": {
+    "T": 200,
+    "n_per_class": 80,
+    "n_classes": 6,
+    "random_state": 42
+  },
+  "noise": {
+    "sigma": 0.35,
+    "p_imp": 0.02,
+    "A_imp": 3.5,
+    "A_drift": 0.5,
+    "T_drift_multiplier": 1.5
+  },
+  "projection": {
+    "method": "qp",
+    "max_iter": 1000,
+    "tol": 1e-07,
+    "admm_rho": 10.0,
+    "admm_abs_tol": 0.0001,
+    "admm_rel_tol": 0.0001
+  },
+  "p0_grid": [
+    28,
+    32,
+    36,
+    40,
+    44,
+    48,
+    52,
+    56,
+    64
+  ]
+}

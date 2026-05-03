@@ -1,0 +1,11 @@
+{
+  "P0": 40,
+  "method": "qp",
+  "max_constraint_violation": 2.315592162460689e-12,
+  "mean_constraint_violation": 4.998163341540796e-13,
+  "max_idempotence_error": 0.0,
+  "mean_idempotence_error": 0.0,
+  "max_nonexpansive_ratio": 0.939432390703227,
+  "mean_nonexpansive_ratio": 0.7660036705757293,
+  "max_excess_over_one": 0.0
+}
